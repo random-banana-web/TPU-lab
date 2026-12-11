@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roofline simulator</title>
+<style>
+:root{
+  --bg:#ffffff; --fg:#1a1a1a; --muted:#667085; --grid:#e4e7ec; --card:#f6f7f9;
+  --accent:#1f77b4; --base:#98a2b3;
+  --mlp:#d62728; --lstm:#2a9d3f; --cnn:#7e57c2; --orange:#c2610c;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --grid:#222a35; --card:#161b22;
+    --accent:#58a6ff; --base:#6e7681;
+    --mlp:#ff6b6b; --lstm:#56d364; --cnn:#b392f0; --orange:#f0883e;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:860px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 20px}
+.panel{background:var(--card);border-radius:12px;padding:16px}
+.presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+button{font:inherit;padding:6px 12px;border-radius:8px;border:1px solid var(--grid);
+  background:var(--bg);color:var(--fg);cursor:pointer}
+button:hover{border-color:var(--accent)}
+.controls{display:grid;gap:14px}
+.ctl label{display:flex;justify-content:space-between;gap:12px;font-weight:600;margin-bottom:4px}
+.ctl output{font-weight:500;color:var(--accent);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--accent);margin:0}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:16px 0}
+.stat{background:var(--card);border-radius:10px;padding:10px 12px}
+.stat b{display:block;font-size:1.2rem;font-variant-numeric:tabular-nums}
+.stat span{color:var(--muted);font-size:.8rem}
+svg{width:100%;height:auto;display:block}
+.grid{stroke:var(--grid);stroke-width:1}
+.axis{stroke:var(--muted);stroke-width:1}
+.tick{fill:var(--muted);font-size:11px}
+.axlabel{fill:var(--fg);font-size:12px}
+.note-svg{fill:var(--muted);font-size:11px}
+.lab{font-size:12px;font-weight:600}
+table{width:100%;border-collapse:collapse;margin-top:12px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--grid)}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--muted);font-weight:600;font-size:.85rem}
+.mem{color:var(--accent)} .cmp{color:var(--orange)}
+.dot-mlp{fill:var(--mlp)} .dot-lstm{fill:var(--lstm)} .dot-cnn{fill:var(--cnn)}
+.t-mlp{fill:var(--mlp)} .t-lstm{fill:var(--lstm)} .t-cnn{fill:var(--cnn)}
+.note{color:var(--muted);font-size:.85rem;margin-top:14px}
+@media (max-width:560px){
+  .stats{grid-template-columns:1fr}
+  th,td{padding:6px 4px;font-size:.85rem}
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>Roofline simulator</h1>
+  <p class="sub">A sized-down TPU. Change the hardware and watch the roofline and the six workloads respond.</p>
+
+  <section class="panel">
+    <div class="presets">
+      <button type="button" data-preset="tpu1">TPU v1 (DDR3)</button>
+      <button type="button" data-preset="gddr5">TPU' (GDDR5 memory)</button>
+    </div>
+    <div class="controls">
+      <div class="ctl">
+        <label for="N">Systolic array size <output id="oN"></output></label>
+        <input id="N" type="range" min="4" max="10" step="1">
+      </div>
+      <div class="ctl">
+        <label for="F">Clock <output id="oF"></output></label>
+        <input id="F" type="range" min="100" max="2000" step="10">
+      </div>
+      <div class="ctl">
+        <label for="B">Memory bandwidth <output id="oB"></output></label>
+        <input id="B" type="range" min="0.7" max="3" step="0.01">
+      </div>
+    </div>
+  </section>
+
+  <section class="stats" aria-live="polite">
+    <div class="stat"><b id="sPeak"></b><span>Peak compute</span></div>
+    <div class="stat"><b id="sRidge"></b><span>Ridge point</span></div>
+    <div class="stat"><b id="sBw"></b><span>Memory bandwidth</span></div>
+  </section>
+
+  <svg id="chart" viewBox="0 0 760 480" role="img"
+       aria-label="Log-log roofline chart with six workloads"></svg>
+
+  <table>
+    <thead>
+      <tr><th>Workload</th><th>Intensity</th><th>Roofline limit</th><th>vs TPU v1</th><th>Limited by</th></tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <p class="note">
+    Dots sit on the roofline, so they show the <em>best a workload could do</em> on this hardware, not what it
+    would really get. On the real TPU v1, for example, CNN1 reaches only about 15% of its roofline limit.
+    Operational intensity is in MACs per weight byte and performance in TOPS (1 MAC = 2 ops), as in the TPU paper.
+    Intensity is treated as a fixed property of each workload (weights read once per batch, 8-bit, activations kept
+    on chip). Intensities are from the paper's Table 1.
+  </p>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var BASE = { N: 256, f: 700, bw: 34 };
+  var GDDR5 = { N: 256, f: 700, bw: 180 };
+  var state = { N: BASE.N, f: BASE.f, bw: BASE.bw };
+
+  var WORKLOADS = [
+    { n: "MLP0",  oi: 200,  t: "mlp",  pos: "ul" },
+    { n: "MLP1",  oi: 168,  t: "mlp",  pos: "dr" },
+    { n: "LSTM0", oi: 64,   t: "lstm", pos: "ul" },
+    { n: "LSTM1", oi: 96,   t: "lstm", pos: "dr" },
+    { n: "CNN0",  oi: 2888, t: "cnn",  pos: "up" },
+    { n: "CNN1",  oi: 1750, t: "cnn",  pos: "dn" }
+  ];
+
+  // ---- the model (same as roofline.py) ----
+  function hw(s) {
+    var peakMacs = s.N * s.N * s.f * 1e6;
+    var bw = s.bw * 1e9;
+    return { peakMacs: peakMacs, bw: bw, peakTops: 2 * peakMacs / 1e12, ridge: peakMacs / bw };
+  }
+  function attain(h, oi) {            // TOPS
+    return 2 * Math.min(h.peakMacs, h.bw * oi) / 1e12;
+  }
+
+  // ---- formatting ----
+  function fmt(v) {
+    if (v >= 100) return v.toFixed(0);
+    if (v >= 10) return v.toFixed(1);
+    return v.toFixed(2);
+  }
+  function fmtBw(v) { return v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, ""); }
+
+  // ---- chart geometry ----
+  var W = 760, H = 480, M = { l: 62, r: 18, t: 16, b: 52 };
+  var X0 = 1, X1 = 1e4, Y0 = 0.01, Y1 = 1e4;
+  function lg(v) { return Math.log(v) / Math.LN10; }
+  function px(x) { return M.l + (lg(x) - lg(X0)) / (lg(X1) - lg(X0)) * (W - M.l - M.r); }
+  function py(y) { return H - M.b - (lg(y) - lg(Y0)) / (lg(Y1) - lg(Y0)) * (H - M.t - M.b); }
+
+  function roofPath(h) {
+    var xs = [X0, X1];
+    if (h.ridge > X0 && h.ridge < X1) xs.splice(1, 0, h.ridge);
+    return xs.map(function (x, i) {
+      return (i ? "L" : "M") + px(x).toFixed(1) + " " + py(attain(h, x)).toFixed(1);
+    }).join(" ");
+  }
+
+  function $(id) { return document.getElementById(id); }
+
+  function render() {
+    var h = hw(state), b = hw(BASE);
+
+    $("oN").textContent = state.N + " × " + state.N + " (" + (state.N * state.N).toLocaleString() + " MACs)";
+    $("oF").textContent = state.f + " MHz";
+    $("oB").textContent = fmtBw(state.bw) + " GB/s";
+    $("sPeak").textContent = fmt(h.peakTops) + " TOPS";
+    $("sRidge").textContent = Math.round(h.ridge).toLocaleString() + " MACs/byte";
+    $("sBw").textContent = fmtBw(state.bw) + " GB/s";
+
+    var s = "";
+    s += '<defs><clipPath id="plot"><rect x="' + M.l + '" y="' + M.t + '" width="' + (W - M.l - M.r) +
+         '" height="' + (H - M.t - M.b) + '"/></clipPath></defs>';
+
+    // grid + tick labels
+    var xt = [[1, "1"], [10, "10"], [100, "100"], [1e3, "1k"], [1e4, "10k"]];
+    xt.forEach(function (t) {
+      s += '<line class="grid" x1="' + px(t[0]) + '" x2="' + px(t[0]) + '" y1="' + M.t + '" y2="' + (H - M.b) + '"/>';
+      s += '<text class="tick" x="' + px(t[0]) + '" y="' + (H - M.b + 16) + '" text-anchor="middle">' + t[1] + '</text>';
+    });
+    var yt = [[0.01, "0.01"], [0.1, "0.1"], [1, "1"], [10, "10"], [100, "100"], [1e3, "1k"], [1e4, "10k"]];
+    yt.forEach(function (t) {
+      s += '<line class="grid" x1="' + M.l + '" x2="' + (W - M.r) + '" y1="' + py(t[0]) + '" y2="' + py(t[0]) + '"/>';
+      s += '<text class="tick" x="' + (M.l - 8) + '" y="' + (py(t[0]) + 4) + '" text-anchor="end">' + t[1] + '</text>';
+    });
+    s += '<line class="axis" x1="' + M.l + '" x2="' + (W - M.r) + '" y1="' + (H - M.b) + '" y2="' + (H - M.b) + '"/>';
+    s += '<line class="axis" x1="' + M.l + '" x2="' + M.l + '" y1="' + M.t + '" y2="' + (H - M.b) + '"/>';
+    s += '<text class="axlabel" x="' + ((M.l + W - M.r) / 2) + '" y="' + (H - 10) + '" text-anchor="middle">Operational intensity (MACs per weight byte)</text>';
+    s += '<text class="axlabel" transform="translate(16 ' + ((M.t + H - M.b) / 2) + ') rotate(-90)" text-anchor="middle">Performance (TOPS)</text>';
+
+    s += '<g clip-path="url(#plot)">';
+
+    // baseline (TPU v1), dashed
+    s += '<path d="' + roofPath(b) + '" fill="none" stroke="var(--base)" stroke-width="2" stroke-dasharray="6 5"/>';
+    // current roofline
+    s += '<path d="' + roofPath(h) + '" fill="none" stroke="var(--accent)" stroke-width="3" stroke-linejoin="round"/>';
+
+    // ridge marker
+    if (h.ridge > X0 && h.ridge < X1) {
+      var rx = px(h.ridge);
+      s += '<line x1="' + rx + '" x2="' + rx + '" y1="' + py(h.peakTops) + '" y2="' + (H - M.b) +
+           '" stroke="var(--muted)" stroke-dasharray="2 4"/>';
+      s += '<circle cx="' + rx + '" cy="' + py(h.peakTops) + '" r="5" fill="var(--accent)"/>';
+      var left = rx > W * 0.6;
+      s += '<text class="note-svg" x="' + (left ? rx - 8 : rx + 8) + '" y="' + (H - M.b - 12) +
+           '" text-anchor="' + (left ? "end" : "start") + '">ridge ≈ ' + Math.round(h.ridge).toLocaleString() + ' MACs/byte</text>';
+    }
+    // peak label
+    s += '<text class="note-svg" x="' + (W - M.r - 6) + '" y="' + (py(h.peakTops) + 17) +
+         '" text-anchor="end">peak ' + fmt(h.peakTops) + ' TOPS</text>';
+
+    // workloads
+    WORKLOADS.forEach(function (w) {
+      var y = attain(h, w.oi), x = px(w.oi), yy = py(y);
+      var dx = 0, dy = 0, anchor = "middle";
+      if (w.pos === "ul") { dx = -9; dy = -9; anchor = "end"; }
+      if (w.pos === "dr") { dx = 9; dy = 16; anchor = "start"; }
+      if (w.pos === "up") { dy = -11; }
+      if (w.pos === "dn") { dy = 20; }
+      s += '<circle class="dot-' + w.t + '" cx="' + x + '" cy="' + yy + '" r="5.5"><title>' + w.n +
+           ': ' + fmt(y) + ' TOPS limit at ' + w.oi + ' MACs/byte</title></circle>';
+      s += '<text class="lab t-' + w.t + '" x="' + (x + dx) + '" y="' + (yy + dy) + '" text-anchor="' + anchor + '">' + w.n + '</text>';
+    });
+    s += '</g>';
+
+    // legend (top-left of plot)
+    var lx = M.l + 14, ly = M.t + 18;
+    s += '<line x1="' + lx + '" x2="' + (lx + 26) + '" y1="' + ly + '" y2="' + ly + '" stroke="var(--accent)" stroke-width="3"/>';
+    s += '<text class="note-svg" x="' + (lx + 34) + '" y="' + (ly + 4) + '">your design</text>';
+    s += '<line x1="' + lx + '" x2="' + (lx + 26) + '" y1="' + (ly + 20) + '" y2="' + (ly + 20) +
+         '" stroke="var(--base)" stroke-width="2" stroke-dasharray="6 5"/>';
+    s += '<text class="note-svg" x="' + (lx + 34) + '" y="' + (ly + 24) + '">TPU v1 baseline</text>';
+
+    $("chart").innerHTML = s;
+
+    // table
+    var rows = "";
+    WORKLOADS.forEach(function (w) {
+      var a = attain(h, w.oi), a0 = attain(b, w.oi), mem = w.oi < h.ridge;
+      var ratio = a / a0;
+      rows += "<tr><td>" + w.n + "</td><td>" + w.oi.toLocaleString() + "</td><td>" + fmt(a) +
+              " TOPS</td><td>×" + (ratio >= 10 ? ratio.toFixed(1) : ratio.toFixed(2)) + "</td><td class=\"" +
+              (mem ? "mem" : "cmp") + "\">" + (mem ? "memory" : "compute") + "</td></tr>";
+    });
+    $("rows").innerHTML = rows;
+  }
+
+  // ---- controls ----
+  function bwFromSlider(v) {
+    var x = Math.pow(10, v);
+    return x >= 20 ? Math.round(x) : Math.round(x * 10) / 10;
+  }
+  function syncControls() {
+    $("N").value = Math.round(Math.log(state.N) / Math.LN2);
+    $("F").value = state.f;
+    $("B").value = lg(state.bw).toFixed(3);
+  }
+  $("N").addEventListener("input", function (e) { state.N = Math.pow(2, +e.target.value); render(); });
+  $("F").addEventListener("input", function (e) { state.f = +e.target.value; render(); });
+  $("B").addEventListener("input", function (e) { state.bw = bwFromSlider(+e.target.value); render(); });
+
+  document.querySelectorAll("[data-preset]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var p = btn.getAttribute("data-preset") === "gddr5" ? GDDR5 : BASE;
+      state.N = p.N; state.f = p.f; state.bw = p.bw;
+      syncControls(); render();
+      btn.blur();
+    });
+  });
+
+  syncControls();
+  render();
+})();
+</script>
+</body>
+</html>
