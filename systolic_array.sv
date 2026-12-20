@@ -1,17 +1,3 @@
-// ARRAY_SIZE x ARRAY_SIZE weight-stationary systolic array
-// (int8 activations/weights, int32 sums).
-//
-// Computes C = A * W where W (ARRAY_SIZE x ARRAY_SIZE) is held in the PEs
-// and the rows of A are streamed in from the left, with row r delayed by
-// r cycles (the skew is done by whoever drives the array, e.g. the
-// testbench or an input_skew module).
-//
-// Weight load: hold load_weight high for ARRAY_SIZE cycles, presenting one
-// row of W per cycle on weight_in (one weight per column), LAST row first.
-// The rows shift down the columns and settle with W[r][c] in PE(r,c).
-//
-// Timing: A[m][r] must be driven on activation_in row r at cycle m + r.
-//         C[m][c] appears on sum_out column c at cycle m + ARRAY_SIZE + c.
 module systolic_array 
 #(
     parameter int ARRAY_SIZE       = 4,
@@ -61,7 +47,7 @@ module systolic_array
                 #(
                     .ACTIVATION_WIDTH (ACTIVATION_WIDTH),
                     .SUM_WIDTH        (SUM_WIDTH)
-                ) pe_instant 
+                ) pe_inst
                 (
                     .clk            (clk),
                     .rst_n          (rst_n),
