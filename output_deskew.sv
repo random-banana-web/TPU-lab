@@ -1,7 +1,4 @@
 // Output de-skew: lane i of the bus is delayed by NUM_LANES-1-i cycles.
-// The last lane is a plain wire and lane 0 gets the longest delay. The
-// systolic array's result columns come out staggered (column c is c
-// cycles after column 0); this lines them back up on the same cycle.
 module output_deskew #(
     parameter int NUM_LANES  = 4,
     parameter int DATA_WIDTH = 8

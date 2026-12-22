@@ -15,3 +15,10 @@ Two ways to skew input and deskew output-
    accumulator c cycles later, so the data is skewed by when it is moved and
    no delay registers are needed.
 for small arrays like this one its fine to use extra flip flops for the delay registers method but if array is large, cost of flipflops increase hence the more complicated control method is used. 
+### Latency
+To find latency we follow the slowest path, which is the last element of a row, going to the last column:
+- Input skew: it is on the last lane, so it is held N-1 cycles.
+- Array: N-1 hops right to the last column, plus 1 cycle for the last PE to
+  register its sum (N in total).
+- Output de-skew: this is the last column, so it gets no extra delay.
+
